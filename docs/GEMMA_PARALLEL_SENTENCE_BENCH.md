@@ -42,7 +42,7 @@ Standard library only; Python 3.11 works.
 ## Steps for the local agent
 
 1. Offline check (any machine):
-   `py -m unittest discover -s scripts\gemma-bench` must report 16 tests OK.
+   `py -m unittest discover -s scripts\gemma-bench` must report 25 tests OK.
 2. On the Windows GPU machine, stop Pencil's Gemma broker first so nothing
    else holds VRAM. Use `local\runtime\llama-server.exe` and
    `local\gemma-4-12b-it-qat-q4_0.gguf` from the installed bundle (see
@@ -113,9 +113,48 @@ Line numbers are for commit `93c2cbf`.
   requests make soft cancellation cheaper: drop the pending sentences and
   let the in-flight ones finish.
 - `local_prompt` (line 984): sparse `edits` for grammar sources over 64
-  bytes. Sparse edits fail when a span repeats (`edit_anchor`); the mock run
-  shows this on 16-sentence documents with repeated sentences.
+  bytes. See "Repeated sentences" below for the apply rule.
 - StyleAlign is out of scope: its anchors span paragraphs.
+
+## Repeated sentences
+
+Rule: when the same sentence appears more than once, every copy gets the same
+correction, and a span that merely also appears inside a *different* sentence
+is never changed by accident.
+
+Bench implementation (`sentence_protocol.py`):
+
+- `edit_spans` / `parse_edits`: a `src` that occurs once is applied there.
+  A `src` that occurs several times is applied to every occurrence only when
+  each occurrence sits at the same offset inside identical sentence text
+  (the sentence, or run of sentences, it touches). Otherwise the response is
+  rejected as `edit_ambiguous`, as today. Also rejected: self-overlapping
+  occurrences (`aa` in `aaa`), overlapping or nested spans across edits
+  (`edit_overlap`), the same `src` with two different fixes
+  (`edit_conflict`), no-op edits and more than 16 edits. Identical duplicate
+  pairs collapse into one.
+- The edits prompt now says one edit fixes every identical copy.
+- `unify_duplicates`: for `changed`, `sentence` and `group`, identical source
+  sentences end up identical; the earliest changed copy wins and the receipt
+  counts `duplicates_propagated` and `duplicate_conflicts` (the model fixed
+  the same sentence two different ways).
+- `sentence` mode sends one request per distinct sentence and reuses the
+  answer for copies, so repeated sentences also cost no extra requests.
+- Tests: `Duplicates` in `test_sentence_protocol.py` (identical sentence twice
+  and three times, repeated multi-sentence span, span inside a different
+  sentence, different offsets, overlapping and nested spans, duplicate and
+  conflicting pairs, edit limit, sentence-level unification) and the s16
+  checks in `test_parallel_bench_mock.py`.
+
+Production change needed (not made on this branch):
+`edited_replacement` in `src-tauri/src/local_gemma.rs` (line 750) returns
+`gemma_ambiguous_edit` whenever `source.rfind(&before) != Some(start)`. Port
+`edit_spans`: collect every occurrence, reject self-overlap, compare the
+sentence context of each occurrence, push one range per occurrence, keep the
+existing overlap, `MAX_TEXT` and empty-result checks, and keep the 16-edit cap
+counted per model edit. Update the sparse prompt in `local_prompt`
+(line 984) with the same sentence about identical copies, and add Rust unit
+tests mirroring `Duplicates`.
 
 ## Integration sketch if adopted
 

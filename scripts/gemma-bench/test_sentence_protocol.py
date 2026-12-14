@@ -91,9 +91,88 @@ class Full(unittest.TestCase):
         self.assertEqual(sp.parse_edits('{"edits":[["안됩니다","안 됩니다"],["발생할수","발생할 수"]]}', src),
                          "보내면 안 됩니다. 발생할 수 있습니다.")
         for content in ('{"edits":[["없는","x"]]}', '{"edits":[["다","x"]]}',
-                        '{"edits":[["안됩니다","x"],["됩니다. 발","y"]]}', '{"edits":[["","x"]]}'):
+                        '{"edits":[["안됩니다","x"],["됩니다. 발","y"]]}', '{"edits":[["","x"]]}',
+                        '{"edits":[["안됩니다","안됩니다"]]}'):
             with self.assertRaises(sp.ProtocolError, msg=content):
                 sp.parse_edits(content, src)
+
+
+class Duplicates(unittest.TestCase):
+    """The same sentence twice in one document is corrected the same way."""
+
+    def edits(self, pairs, src):
+        return sp.parse_edits(json.dumps({"edits": pairs}, ensure_ascii=False), src)
+
+    def reason(self, pairs, src):
+        with self.assertRaises(sp.ProtocolError) as cm:
+            self.edits(pairs, src)
+        return str(cm.exception)
+
+    def test_identical_sentence_twice_fixed_in_both(self):
+        src = "보내면 안됩니다. 오늘은 맑습니다. 보내면 안됩니다."
+        self.assertEqual(self.edits([["안됩니다", "안 됩니다"]], src),
+                         "보내면 안 됩니다. 오늘은 맑습니다. 보내면 안 됩니다.")
+        src = "There is three open issues.\n\nThere is three open issues."
+        self.assertEqual(self.edits([["is three", "are three"]], src),
+                         "There are three open issues.\n\nThere are three open issues.")
+
+    def test_three_copies_and_a_second_edit(self):
+        src = "A student have left. B is fine. A student have left. A student have left."
+        self.assertEqual(self.edits([["student have", "student has"], ["B is", "B is now"]], src),
+                         "A student has left. B is now fine. A student has left. A student has left.")
+
+    def test_repeated_multi_sentence_span(self):
+        src = "발생할수 있습니다. 확인하세요. 발생할수 있습니다. 확인하세요."
+        self.assertEqual(self.edits([["발생할수 있습니다. 확인", "발생할 수 있습니다. 확인"]], src),
+                         "발생할 수 있습니다. 확인하세요. 발생할 수 있습니다. 확인하세요.")
+
+    def test_span_inside_a_different_sentence_is_not_changed_by_accident(self):
+        src = "There is three open issues. This is three times faster."
+        self.assertEqual(self.reason([["is three", "are three"]], src), "edit_ambiguous")
+        src = "보내면 안됩니다. 지금은 안됩니다만 내일은 됩니다."
+        self.assertEqual(self.reason([["안됩니다", "안 됩니다"]], src), "edit_ambiguous")
+        # Same sentence twice plus a different sentence that shares the words:
+        # a short span is rejected, a span with enough context fixes only the copies.
+        src = "There is three open issues. This is three times faster. There is three open issues."
+        self.assertEqual(self.reason([["is three", "are three"]], src), "edit_ambiguous")
+        self.assertEqual(self.edits([["There is three", "There are three"]], src),
+                         "There are three open issues. This is three times faster. There are three open issues.")
+
+    def test_same_words_at_a_different_offset_in_identical_sentences(self):
+        # "가" appears twice inside each identical sentence: different offsets, so ambiguous.
+        src = "가나가다. 가나가다."
+        self.assertEqual(self.reason([["가", "카"]], src), "edit_ambiguous")
+
+    def test_overlapping_and_nested_spans_are_rejected(self):
+        src = "보내면 안됩니다. 보내면 안됩니다."
+        self.assertEqual(self.reason([["안됩니다", "안 됩니다"], ["됩니다", "된다"]], src), "edit_overlap")
+        self.assertEqual(self.reason([["보내면 안됩니다", "보내면 안 됩니다"], ["면 안", "면 절대 안"]], src),
+                         "edit_overlap")
+        self.assertEqual(self.reason([["aa", "b"]], "aaa."), "edit_ambiguous")  # self-overlap
+
+    def test_duplicate_and_conflicting_pairs(self):
+        src = "보내면 안됩니다. 보내면 안됩니다."
+        self.assertEqual(self.edits([["안됩니다", "안 됩니다"], ["안됩니다", "안 됩니다"]], src),
+                         "보내면 안 됩니다. 보내면 안 됩니다.")
+        self.assertEqual(self.reason([["안됩니다", "안 됩니다"], ["안됩니다", "안돼요"]], src), "edit_conflict")
+
+    def test_edit_limit(self):
+        src = " ".join(f"문장{i}입니다." for i in range(20))
+        pairs = [[f"문장{i}입", f"문장 {i}입"] for i in range(17)]
+        self.assertEqual(self.reason(pairs, src), "edit_limit")
+
+    def test_unify_sentence_level_changes(self):
+        s = ["A is.", "B.", "A is.", "A is."]
+        out, propagated, conflicts = sp.unify_duplicates(s, {2: "A are."})
+        self.assertEqual(out, {0: "A are.", 2: "A are.", 3: "A are."})
+        self.assertEqual((propagated, conflicts), (2, 0))
+        out, propagated, conflicts = sp.unify_duplicates(s, {0: "A are.", 3: "A was."})
+        self.assertEqual(out, {0: "A are.", 2: "A are.", 3: "A are."})
+        self.assertEqual((propagated, conflicts), (1, 1))
+        self.assertEqual(sp.unify_duplicates(s, {1: "B!"}), ({1: "B!"}, 0, 0))
+        segs = sp.split_sentences("A is. B. A is.")
+        self.assertEqual(sp.apply_sentence_changes(segs, sp.unify_duplicates(["A is.", "B.", "A is."], {0: "A are."})[0]),
+                         "A are. B. A are.")
 
     def test_replacement(self):
         self.assertEqual(sp.parse_full('{"replacement":null}', "a"), "a")

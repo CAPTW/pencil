@@ -40,7 +40,7 @@ class Bench(unittest.TestCase):
         return results, receipt
 
     def test_clean_run_all_modes(self):
-        results, receipt = self.run_bench(4)
+        results, receipt = self.run_bench(4, extra=["--keep-text"])
         self.assertEqual(set(results), {f"np4_{m}" for m in bench.MODES})
         docs = len(bench.build_docs(7))
         for key, s in results.items():
@@ -56,11 +56,22 @@ class Bench(unittest.TestCase):
         # One request for 16 Korean sentences can exceed the production 256-token cap
         # in the mock's token estimate; split modes never carry that much per request.
         self.assertGreaterEqual(results["np4_changed"]["truncated"], 0)
-        # Sparse edits cannot anchor a span that repeats in long documents.
-        self.assertGreater(results["np4_full"]["failures"].get("parse_edit_anchor", 0), 0)
-        # Sentence mode sends one request per sentence; output stays small.
+        # Repeated sentences no longer break sparse edits: every copy is fixed.
+        full = results["np4_full"]
+        self.assertEqual(full["failures"], {}, full["failures"])
+        self.assertEqual(full["recall"], 1.0)
+        # Sentence mode sends one request per DISTINCT sentence (s16 repeats each of 8).
         sent = [r for r in receipt["docs"] if r["mode"] == "sentence" and r["bucket"] == "s16"]
-        self.assertTrue(all(r["requests"] == 16 for r in sent))
+        self.assertTrue(sent and all(r["requests"] == 8 for r in sent))
+        self.assertGreater(results["np4_sentence"]["duplicates_propagated"], 0)
+        # Every planted error in s16 appears twice and is fixed twice, in every mode.
+        for r in receipt["docs"]:
+            if r["bucket"] != "s16" or not r["ok_strict"]:
+                continue
+            for wrong, right in bench.KNOWN_FIXES:
+                if right in r["output"]:
+                    self.assertGreaterEqual(r["output"].count(right), 2, (r["mode"], right))
+                    self.assertNotIn(wrong, r["output"], (r["mode"], wrong))
         self.assertNotIn("key", receipt["config"])
 
     def test_faults_are_counted_not_crashing(self):

@@ -10,7 +10,7 @@ Modes (all run on the same synthetic documents, interleaved per document):
   full      production-like single request (replacement, or sparse edits for
             grammar sources over 64 bytes) -- the baseline
   changed   single request, numbered sentences, returns only changed ones
-  sentence  one request per sentence, concurrent, neighbours read-only
+  sentence  one request per distinct sentence, concurrent, neighbours read-only
   group     consecutive groups of --group-size sentences, concurrent, each
             group in changed-only form with one read-only neighbour each side
 
@@ -69,6 +69,8 @@ EN_POOL = [
     ("There is three open issues in the tracker.", ["There are"]),
     ("The reviewer approved version 2.4 on Monday.", []),
 ]
+# Repeated sentences in s8/s16 documents exercise the "same sentence twice"
+# rule: every copy must receive the same correction in every mode.
 # Mock server only: how a "perfect" model would fix the planted errors.
 KNOWN_FIXES = [("안됩니다", "안 됩니다"), ("발생할수", "발생할 수"), ("금요일 까지", "금요일까지"),
                ("진행 할", "진행할"), ("results is", "results are"), ("student have", "student has"),
@@ -251,7 +253,12 @@ def run_doc(mode, doc, server, a, pool):
         prompt, schema, kind = sp.changed_request(sentences, intent)
         jobs.append((list(range(len(sentences))), prompt, schema, a.max_tokens, kind))
     elif mode == "sentence":
+        # One request per distinct sentence; repeated sentences reuse its answer.
+        first = {}
         for k, s in enumerate(sentences):
+            if s in first:
+                continue
+            first[s] = k
             prompt, schema, kind = sp.sentence_request(
                 s, intent, sentences[k - 1] if k else "", sentences[k + 1] if k + 1 < len(sentences) else "")
             jobs.append(([k], prompt, schema, a.sentence_max_tokens, kind))
@@ -287,7 +294,9 @@ def run_doc(mode, doc, server, a, pool):
                 reason = "parse_" + str(e)
         if reason:
             failures[reason] = failures.get(reason, 0) + 1
+    propagated = conflicts = 0
     if mode != "full":
+        changes, propagated, conflicts = sp.unify_duplicates(sentences, changes)
         output = sp.apply_sentence_changes(segments, changes)
     doc_ms = round((time.perf_counter() - t) * 1000, 1)
     ok_strict = not failures
@@ -310,7 +319,8 @@ def run_doc(mode, doc, server, a, pool):
            "prompt_tokens": sum(r.get("prompt_n", 0) for r in rows),
            "decode_ms_per_token": [round(r["predicted_ms"] / r["predicted_n"], 2) for r in rows
                                    if r.get("predicted_n")],
-           "changed_sentences": len(changes) if mode != "full" else None}
+           "changed_sentences": len(changes) if mode != "full" else None,
+           "duplicates_propagated": propagated, "duplicate_conflicts": conflicts}
     rec.update(score(doc, final))
     if a.keep_text:
         rec["output"] = final
@@ -354,6 +364,8 @@ def summarize(recs):
             out["failures"][k] = out["failures"].get(k, 0) + v
         for g in r["guard_fails"]:
             out["guard_fails"][g] = out["guard_fails"].get(g, 0) + 1
+    out["duplicates_propagated"] = sum(r["duplicates_propagated"] for r in recs)
+    out["duplicate_conflicts"] = sum(r["duplicate_conflicts"] for r in recs)
     errors = sum(r["errors"] for r in recs)
     clean = sum(r["clean"] for r in recs)
     out["truncated"] = out["failures"].get("truncated", 0)
